@@ -18,8 +18,8 @@ Each node is pushed as a parent dataset (datatype = node name) with these childr
 | datatype    | content                                                       |
 |-------------|---------------------------------------------------------------|
 | `node_info` | `node.json`                                                   |
-| `state`     | `quam_state/state.json`                                       |
-| `wiring`    | `quam_state/wiring.json`                                      |
+| `state`     | `quam_state/state.json`, as a JSON patch (see below)          |
+| `wiring`    | `quam_state/wiring.json`, as a JSON patch (see below)         |
 | `node_data` | `data.json` (fit results and references to the dataset files) |
 | `figure`    | one per `*.png`, base64 encoded                               |
 | `exp_data`  | a single dataset bundling all `*.h5` / `*.npz` files          |
@@ -33,6 +33,31 @@ The total encoded size of the bundle is capped by `max_raw_bytes` (default
 15 MiB). If it does not fit, the largest files are skipped with a warning and
 listed under `skipped_raw_files` in the parent dataset. Raw-data upload can be
 turned off with `upload_raw_data=False`.
+
+### State and wiring as JSON patches
+
+`state.json` and `wiring.json` are not uploaded in full. They are stored as an
+RFC 6902 JSON patch against the latest `state` / `wiring` dataset in the
+backend's **state store** at upload time (the state store itself keeps full
+states):
+
+```json
+{"__type__": "quam/json-patch",
+ "reference": {"store": "state", "datatype": "state", "id": 86454},
+ "sha256": "<sha256 of the full document, canonical JSON>",
+ "patch": [{"op": "replace", "path": "/qubits/qA1/f_01", "value": 5.1e9}]}
+```
+
+On download the patch is applied to the referenced state-store dataset and the
+result is checked against `sha256`. If no reference can be fetched at upload
+time the full document is uploaded instead; `quam_as_patch=False` turns
+patching off. Full documents uploaded by older versions are still read as is.
+
+To get the full state and wiring of a node run:
+
+```python
+state, wiring = QualibrateCloudHandler.get_node_quam_state("arbel", run_id)
+```
 
 ## Installation
 
