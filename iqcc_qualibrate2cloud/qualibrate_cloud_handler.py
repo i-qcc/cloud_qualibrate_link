@@ -1,6 +1,7 @@
 import json
 import base64
 import hashlib
+import math
 import zlib
 from pathlib import Path
 from iqcc_cloud_client import IQCC_Cloud
@@ -23,6 +24,23 @@ DEFAULT_MAX_RAW_BYTES = 15 * 1024**2
 # list_children returns 10 items by default; nodes saved in batches can have
 # many more raw-data files.
 CHILDREN_LIMIT = 1000
+
+
+def _json_safe(obj):
+    """Return a copy of `obj` with NaN / +-Infinity floats replaced by None.
+
+    QUAlibrate writes failed fits as NaN into node.json / data.json, and
+    Python's json reads them back as floats. The cloud client sends payloads
+    as strict JSON (httpx uses allow_nan=False), so a single NaN makes the
+    whole push raise. None (JSON null) is how a failed value reads anyway.
+    """
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 class QualibrateCloudHandler:
@@ -223,61 +241,48 @@ class QualibrateCloudHandler:
             data=parent_data,
         )
 
-        # Push node.json data
-        qc.data.push(
-            datatype="node_info",
-            data=self.node_data,
-            parent_id=parent.id,
-            comment=self.experiment_name,
-        )
+        # Each child dataset is pushed on its own, so one bad payload cannot
+        # drop the others (e.g. figures lost because data.json held a NaN).
+        failed = []
 
-        # Push state.json data
-        qc.data.push(
-            datatype="state",
-            data=self.state_data,
-            parent_id=parent.id,
-            comment=self.experiment_name,
-        )
-
-        # Push wiring.json data
-        if self.wiring_data is not None:
-            qc.data.push(
-                datatype="wiring",
-                data=self.wiring_data,
-                parent_id=parent.id,
-                comment=self.experiment_name,
-            )
-
-        # Push data.json (fit results and dataset references)
-        if self.results_data is not None:
-            qc.data.push(
-                datatype="node_data",
-                data=self.results_data,
-                parent_id=parent.id,
-                comment=self.experiment_name,
-            )
-
-        # Push PNG files
-        for png_data in self.png_data.values():
-            qc.data.push(
-                datatype="figure",
-                data=png_data,
-                parent_id=parent.id,
-                comment=self.experiment_name,
-            )
-
-        # Push all raw-data files as one dataset
-        if raw_bundle is not None:
-            if (
-                qc.data.push(
-                    datatype=EXP_DATA_DATATYPE,
-                    data=raw_bundle,
-                    parent_id=parent.id,
-                    comment=self.experiment_name,
+        def push_child(datatype: str, data) -> None:
+            try:
+                ok = (
+                    qc.data.push(
+                        datatype=datatype,
+                        data=data,
+                        parent_id=parent.id,
+                        comment=self.experiment_name,
+                    )
+                    is not None
                 )
-                is None
-            ):
-                print("✗ Failed to upload raw data")
+            except Exception as e:
+                print(f"✗ Failed to upload {datatype}: {e}")
+                ok = False
+            else:
+                if not ok:
+                    print(f"✗ Failed to upload {datatype}")
+            if not ok:
+                failed.append(datatype)
+
+        # node.json and data.json carry fit results, which may contain NaN.
+        # state.json / wiring.json are pushed as-is.
+        push_child("node_info", _json_safe(self.node_data))
+        push_child("state", self.state_data)
+        if self.wiring_data is not None:
+            push_child("wiring", self.wiring_data)
+        if self.results_data is not None:
+            push_child("node_data", _json_safe(self.results_data))
+        for png_data in self.png_data.values():
+            push_child("figure", png_data)
+        if raw_bundle is not None:
+            push_child(EXP_DATA_DATATYPE, raw_bundle)
+
+        if failed:
+            raise RuntimeError(
+                f"Uploaded {self.experiment_name} (dataset {parent.id}) "
+                f"partially; failed: {', '.join(failed)}"
+            )
 
     @classmethod
     def _save_experiment_data(
