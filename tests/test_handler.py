@@ -13,6 +13,8 @@ class FakeDataService:
         self.datasets = {}
 
     def push(self, datatype, data="", comment="", parent_id=None):
+        # The real client posts via httpx json=, which refuses NaN / Infinity.
+        json.dumps(data, allow_nan=False)
         dataset_id = len(self.datasets) + 1
         self.datasets[dataset_id] = SimpleNamespace(
             id=dataset_id, type=datatype, data=data, parent_id=parent_id
@@ -126,3 +128,52 @@ def test_corrupted_payload_is_rejected(node_dir):
     payload["size"] = 10
     with pytest.raises(ValueError, match="size"):
         QualibrateCloudHandler.decode_raw_file(payload)
+
+
+def test_nan_in_results_is_uploaded_as_null(fake_cloud, node_dir):
+    # Python's json writes failed fits as NaN / Infinity
+    (node_dir / "data.json").write_text(
+        json.dumps(
+            {
+                "ds_raw": "./ds_raw.h5",
+                "fit_results": {"q1": {"freq": float("nan"), "T2": float("inf")}},
+                "list": [1.0, float("-inf")],
+            }
+        )
+    )
+    (node_dir / "node.json").write_text(
+        json.dumps(
+            {"metadata": {"name": "test_node"}, "data": {"x": float("nan")}}
+        )
+    )
+
+    QualibrateCloudHandler(str(node_dir)).upload_to_cloud("backend")
+
+    by_type = {d.type: d for d in fake_cloud.datasets.values()}
+    assert by_type["node_data"].data["fit_results"]["q1"] == {
+        "freq": None,
+        "T2": None,
+    }
+    assert by_type["node_data"].data["list"] == [1.0, None]
+    assert by_type["node_info"].data["data"]["x"] is None
+    assert {"figure", "exp_data"} <= set(by_type)
+
+
+def test_failed_push_does_not_block_other_datasets(
+    fake_cloud, node_dir, monkeypatch
+):
+    real_push = fake_cloud.push
+
+    def push(datatype, **kwargs):
+        if datatype == "node_data":
+            raise ValueError("boom")
+        return real_push(datatype, **kwargs)
+
+    monkeypatch.setattr(fake_cloud, "push", push)
+
+    with pytest.raises(RuntimeError, match="node_data"):
+        QualibrateCloudHandler(str(node_dir)).upload_to_cloud("backend")
+
+    types = {d.type for d in fake_cloud.datasets.values()}
+    assert "node_data" not in types
+    assert {"node_info", "state", "wiring", "figure", "exp_data"} <= types
